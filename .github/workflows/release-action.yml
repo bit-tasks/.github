@@ -1,0 +1,389 @@
+name: Release GitHub Action (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'SemVer version to release (e.g. 4.1.0). Leave empty to use package.json version.'
+        required: false
+        type: string
+        default: ''
+      package-manager:
+        description: 'Package manager to use (auto, pnpm, npm)'
+        required: false
+        type: string
+        default: 'auto'
+      node-version:
+        description: 'Node.js version used to build the action bundle'
+        required: false
+        type: string
+        default: '24'
+      pnpm-version:
+        description: 'Pinned pnpm major/version (only used when package-manager resolves to pnpm)'
+        required: false
+        type: string
+        default: '10'
+      move-major-tag:
+        description: 'Atomically update floating major tag (e.g. v4) to the verified release commit'
+        required: false
+        type: boolean
+        default: true
+      make-latest:
+        description: 'Mark the GitHub Release as Latest (set false for older-major backports)'
+        required: false
+        type: boolean
+        default: true
+      environment:
+        description: 'Optional GitHub Environment name (e.g. release) for required reviewer approvals'
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: write
+    steps:
+      - name: Enforce default branch
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Releases must be triggered from the default branch ($DEFAULT_BRANCH), got $REF."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Detect package manager
+        id: pm
+        env:
+          INPUT_PM: ${{ inputs.package-manager }}
+        run: |
+          if [ "$INPUT_PM" = "auto" ]; then
+            if [ -f "pnpm-lock.yaml" ]; then
+              PM="pnpm"
+            else
+              PM="npm"
+            fi
+          elif [ "$INPUT_PM" = "pnpm" ] || [ "$INPUT_PM" = "npm" ]; then
+            PM="$INPUT_PM"
+          else
+            echo "::error::Unsupported package-manager '$INPUT_PM'. Expected auto, pnpm, or npm."
+            exit 1
+          fi
+          echo "name=$PM" >> "$GITHUB_OUTPUT"
+          echo "Detected package manager: $PM"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        if: steps.pm.outputs.name == 'pnpm'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ inputs.pnpm-version }}
+
+      - name: Resolve and validate SemVer version
+        id: semver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+
+          async function main() {
+            const rawInput = (process.env.INPUT_VERSION || '').trim();
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const rawVersion = (rawInput || pkg.version || '').replace(/^v/, '');
+
+            const match = rawVersion.match(/^(\d+)\.(\d+)\.(\d+)$/);
+            if (!match) {
+              throw new Error(`Invalid SemVer version '${rawVersion}'. Expected MAJOR.MINOR.PATCH (e.g. 4.1.0).`);
+            }
+
+            const [, major, minor, patch] = match;
+            const fullTag = `v${rawVersion}`;
+            const majorTag = `v${major}`;
+
+            // Enforce immutability: refuse to overwrite an existing full SemVer tag
+            const res = await fetch(
+              `https://api.github.com/repos/${process.env.REPO}/git/ref/tags/${encodeURIComponent(fullTag)}`,
+              {
+                headers: {
+                  Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+                  Accept: 'application/vnd.github+json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                },
+              }
+            );
+            if (res.status === 200) {
+              throw new Error(
+                `Tag '${fullTag}' already exists. Full SemVer tags are immutable — bump package.json to a new version instead of replacing an existing tag.`
+              );
+            }
+            if (res.status !== 404) {
+              throw new Error(`Failed checking tag '${fullTag}': HTTP ${res.status} ${await res.text()}`);
+            }
+
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `version=${rawVersion}\n`);
+            fs.appendFileSync(out, `major=${major}\n`);
+            fs.appendFileSync(out, `minor=${minor}\n`);
+            fs.appendFileSync(out, `patch=${patch}\n`);
+            fs.appendFileSync(out, `full_tag=${fullTag}\n`);
+            fs.appendFileSync(out, `major_tag=${majorTag}\n`);
+            console.log(`Validated release version: ${fullTag} (major tag: ${majorTag})`);
+          }
+
+          main().catch((err) => {
+            console.error(`::error::${err.message}`);
+            process.exit(1);
+          });
+          EOF
+
+      - name: Install dependencies
+        env:
+          PM: ${{ steps.pm.outputs.name }}
+        run: |
+          if [ "$PM" = "pnpm" ]; then
+            pnpm install --frozen-lockfile || pnpm install
+          else
+            npm ci || npm install
+          fi
+
+      - name: Build action
+        env:
+          PM: ${{ steps.pm.outputs.name }}
+        run: |
+          if [ "$PM" = "pnpm" ]; then
+            pnpm run build
+          else
+            npm run build
+          fi
+          if [ ! -f "dist/index.js" ]; then
+            echo "::error::Build did not produce dist/index.js"
+            exit 1
+          fi
+
+      - name: Create verified release commit and tags via GitHub API
+        id: git_release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+          FULL_TAG: ${{ steps.semver.outputs.full_tag }}
+          MAJOR_TAG: ${{ steps.semver.outputs.major_tag }}
+          MOVE_MAJOR_TAG: ${{ inputs.move-major-tag }}
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const repo = process.env.REPO;
+          const token = process.env.GITHUB_TOKEN;
+          const headSha = process.env.HEAD_SHA;
+          const fullTag = process.env.FULL_TAG;
+          const majorTag = process.env.MAJOR_TAG;
+          const moveMajorTag = process.env.MOVE_MAJOR_TAG === 'true';
+
+          async function ghApi(endpoint, method = 'GET', body) {
+            const res = await fetch(`https://api.github.com/repos/${repo}${endpoint}`, {
+              method,
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: 'application/vnd.github+json',
+                'X-GitHub-Api-Version': '2022-11-28',
+                ...(body ? { 'Content-Type': 'application/json' } : {}),
+              },
+              ...(body ? { body: JSON.stringify(body) } : {}),
+            });
+            const text = await res.text();
+            if (!res.ok) {
+              throw new Error(`GitHub API ${method} ${endpoint} failed (${res.status}): ${text}`);
+            }
+            return text ? JSON.parse(text) : null;
+          }
+
+          function walkDir(dir) {
+            const results = [];
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const fullPath = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                results.push(...walkDir(fullPath));
+              } else if (entry.isFile()) {
+                results.push(fullPath);
+              }
+            }
+            return results;
+          }
+
+          async function main() {
+            // 1. Get HEAD commit's tree SHA
+            const headCommit = await ghApi(`/git/commits/${headSha}`);
+            const baseTreeSha = headCommit.tree.sha;
+
+            // 2. Upload all built files in dist/ as blobs
+            const distFiles = walkDir('dist');
+            if (distFiles.length === 0) {
+              throw new Error('dist/ directory is empty.');
+            }
+            const treeEntries = [];
+            for (const filePath of distFiles) {
+              const gitPath = filePath.split(path.sep).join('/');
+              const content = fs.readFileSync(filePath).toString('base64');
+              const blob = await ghApi('/git/blobs', 'POST', {
+                content,
+                encoding: 'base64',
+              });
+              treeEntries.push({
+                path: gitPath,
+                mode: '100644',
+                type: 'blob',
+                sha: blob.sha,
+              });
+              console.log(`Uploaded blob for ${gitPath}: ${blob.sha}`);
+            }
+
+            // 3. Create tree combining HEAD tree + built dist/
+            const newTree = await ghApi('/git/trees', 'POST', {
+              base_tree: baseTreeSha,
+              tree: treeEntries,
+            });
+
+            let releaseCommitSha = headSha;
+            if (newTree.sha === baseTreeSha) {
+              console.log('dist/ matches HEAD tree; tagging HEAD commit directly.');
+            } else {
+              // 4. Create commit via GitHub API (omitting author/committer so GitHub signs it automatically)
+              const commit = await ghApi('/git/commits', 'POST', {
+                message: `chore(release): build dist for ${fullTag}`,
+                tree: newTree.sha,
+                parents: [headSha],
+              });
+              releaseCommitSha = commit.sha;
+              const verified = Boolean(commit.verification && commit.verification.verified);
+              console.log(`Created release commit ${releaseCommitSha} (verified=${verified}, reason=${commit.verification?.reason})`);
+              if (!verified) {
+                throw new Error(
+                  `Release commit ${releaseCommitSha} was not verified by GitHub (reason=${commit.verification?.reason}).`
+                );
+              }
+            }
+
+            // 5. Create immutable full SemVer tag (vX.Y.Z)
+            await ghApi('/git/refs', 'POST', {
+              ref: `refs/tags/${fullTag}`,
+              sha: releaseCommitSha,
+            });
+            console.log(`Created immutable tag ${fullTag} -> ${releaseCommitSha}`);
+
+            // 6. Atomically create or fast-forward/move floating major tag (vX) without deleting it first
+            if (moveMajorTag) {
+              const checkRes = await fetch(
+                `https://api.github.com/repos/${repo}/git/ref/tags/${encodeURIComponent(majorTag)}`,
+                {
+                  headers: {
+                    Authorization: `Bearer ${token}`,
+                    Accept: 'application/vnd.github+json',
+                    'X-GitHub-Api-Version': '2022-11-28',
+                  },
+                }
+              );
+              if (checkRes.status === 200) {
+                await ghApi(`/git/refs/tags/${encodeURIComponent(majorTag)}`, 'PATCH', {
+                  sha: releaseCommitSha,
+                  force: true,
+                });
+                console.log(`Atomically updated floating tag ${majorTag} -> ${releaseCommitSha}`);
+              } else if (checkRes.status === 404) {
+                await ghApi('/git/refs', 'POST', {
+                  ref: `refs/tags/${majorTag}`,
+                  sha: releaseCommitSha,
+                });
+                console.log(`Created floating tag ${majorTag} -> ${releaseCommitSha}`);
+              } else {
+                throw new Error(`Failed checking major tag ${majorTag}: HTTP ${checkRes.status}`);
+              }
+            }
+
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `commit_sha=${releaseCommitSha}\n`);
+          }
+
+          main().catch((err) => {
+            console.error(`::error::${err.message}`);
+            process.exit(1);
+          });
+          EOF
+
+      - name: Create release archive
+        env:
+          VERSION: ${{ steps.semver.outputs.version }}
+        run: |
+          mkdir -p release-assets
+          cp -r dist action.yml package.json release-assets/
+          [ -f pnpm-lock.yaml ] && cp pnpm-lock.yaml release-assets/ || true
+          [ -f package-lock.json ] && cp package-lock.json release-assets/ || true
+          tar -czf "action-v${VERSION}.tar.gz" -C release-assets .
+
+      - name: Create immutable GitHub Release on full SemVer tag
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FULL_TAG: ${{ steps.semver.outputs.full_tag }}
+          VERSION: ${{ steps.semver.outputs.version }}
+          MAKE_LATEST: ${{ inputs.make-latest }}
+        run: |
+          LATEST_FLAG="--latest=false"
+          if [ "$MAKE_LATEST" = "true" ]; then
+            LATEST_FLAG="--latest=true"
+          fi
+          gh release create "$FULL_TAG" \
+            "action-v${VERSION}.tar.gz" \
+            --title "$FULL_TAG" \
+            --generate-notes \
+            "$LATEST_FLAG"
+
+      - name: Write release summary
+        env:
+          REPO: ${{ github.repository }}
+          FULL_TAG: ${{ steps.semver.outputs.full_tag }}
+          MAJOR_TAG: ${{ steps.semver.outputs.major_tag }}
+          COMMIT_SHA: ${{ steps.git_release.outputs.commit_sha }}
+          MOVE_MAJOR_TAG: ${{ inputs.move-major-tag }}
+        run: |
+          {
+            echo "## Release Summary"
+            echo ""
+            echo "- **Immutable Release Tag:** \`${FULL_TAG}\`"
+            echo "- **Verified Release Commit SHA:** \`${COMMIT_SHA}\`"
+            if [ "$MOVE_MAJOR_TAG" = "true" ]; then
+              echo "- **Floating Major Tag:** \`${MAJOR_TAG}\`"
+            fi
+            echo ""
+            echo "### Usage"
+            echo '```yaml'
+            echo "# Recommended for maximum supply-chain security (pinned SHA):"
+            echo "- uses: ${REPO}@${COMMIT_SHA} # ${FULL_TAG}"
+            echo ""
+            echo "# Immutable exact version:"
+            echo "- uses: ${REPO}@${FULL_TAG}"
+            if [ "$MOVE_MAJOR_TAG" = "true" ]; then
+              echo ""
+              echo "# Floating major version (receives non-breaking updates):"
+              echo "- uses: ${REPO}@${MAJOR_TAG}"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
